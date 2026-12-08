@@ -1,0 +1,8 @@
+# Runtime stores (canonical log + derived database + exclusion log)
+events.jsonl
+store.db
+filter.log
+eval-store/
+
+__pycache__/
+*.pyc

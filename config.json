@@ -1,0 +1,10 @@
+{
+  "embed_model": "bge-m3",
+  "ollama_url": "http://127.0.0.1:11434",
+  "weights": {"vector": 0.7, "bm25": 0.3},
+  "rerank": {"enabled": true, "band": 0.4, "same_fact_cos": 0.61},
+  "top_k": 5,
+  "filter_patterns": ["BEGIN USER CONTEXT", "BEGIN EXTERNAL CONTENT", "^\\[system\\]"],
+  "negative_list": [],
+  "near_dup_threshold": 0.92
+}
