@@ -88,8 +88,9 @@ def store_paths(base):
             os.path.join(base, "filter.log"))
 
 
-def open_db(base, cfg):
-    _, db_path, _ = store_paths(base)
+def open_db(base, cfg, db_path=None):
+    if db_path is None:
+        _, db_path, _ = store_paths(base)
     db = sqlite3.connect(db_path)
     db.execute("""CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)""")
     db.execute("""CREATE TABLE IF NOT EXISTS records (
@@ -188,9 +189,14 @@ def cmd_add(cfg, base, text, src_date, date_origin, source, scope):
             return None
     h = hashlib.sha256(text.encode()).hexdigest()
     db = open_db(base, cfg)
-    row = db.execute("SELECT id FROM records WHERE hash=?", (h,)).fetchone()
+    row = db.execute("SELECT id, superseded_by FROM records WHERE hash=?", (h,)).fetchone()
     if row:
-        print(f"DUPLICATE (hash match), existing id={row[0]}")
+        if row[1]:
+            # Not saying this would read as "stored and findable".
+            print(f"DUPLICATE (hash match), existing id={row[0]} is superseded/pruned "
+                  "and excluded from search; nothing added")
+        else:
+            print(f"DUPLICATE (hash match), existing id={row[0]}")
         db.close()
         return row[0]
     vec = embed(cfg, [text])[0]
@@ -268,6 +274,44 @@ def cmd_search(cfg, base, query):
               f"cos={hit['cos']} bm25={hit['bm25']}  {hit['text'][:80]}")
 
 
+def _swap_in_rebuilt_store(tmp_path, db_path):
+    """Put the rebuilt database in the place of store.db.
+
+    store.db-journal (and -wal / -shm) belong to the store.db they lie next
+    to. A journal left by an interrupted write, found next to the REBUILT
+    file, is replayed over it by SQLite on the next open: the rebuild said
+    it succeeded, and the store went back to old pages or became malformed.
+    So the old store's sidecar files go first and the rename comes last.
+    Stopping between two steps leaves:
+      1. SQLite rolls a left-over journal back into the OLD store.db and
+         deletes it. Stopped half-way: the journal still lies next to the
+         file it belongs to, and the next open finishes the job.
+      2. Whatever is left of the sidecar files is removed. After this: the
+         old store.db (rolled back, or as unreadable as it was) with no
+         sidecar, plus store.db.rebuild, which the next rebuild removes.
+      3. os.replace swaps the file in one step. After it: the new store.db
+         with no sidecar.
+    At no point does the new file lie next to an old journal.
+    """
+    try:
+        if os.path.exists(db_path):
+            try:
+                old = sqlite3.connect(db_path)
+                try:
+                    old.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+                finally:
+                    old.close()
+            except sqlite3.Error:
+                pass  # not readable as a database; it is replaced below anyway
+        for suffix in ("-journal", "-wal", "-shm"):
+            if os.path.exists(db_path + suffix):
+                os.remove(db_path + suffix)
+        os.replace(tmp_path, db_path)
+    except OSError as e:
+        sys.exit(f"error: could not put the rebuilt database in place ({e}); "
+                 "store.db was not replaced (is another program using it?)")
+
+
 def cmd_rebuild(cfg, base):
     events_path, db_path, _ = store_paths(base)
     # Check the canonical log exists BEFORE touching store.db, so a
@@ -275,27 +319,47 @@ def cmd_rebuild(cfg, base):
     if not os.path.exists(events_path):
         sys.exit(f"error: event log not found: {events_path}; "
                  "refusing to rebuild (store.db left untouched)")
-    if os.path.exists(db_path):
-        os.remove(db_path)
-    db = open_db(base, cfg)
+    # Build into a scratch file next to store.db and swap it in only after
+    # every event has been applied. If the rebuild stops on the way (Ollama
+    # not reachable, a damaged line in the log), the existing store.db
+    # stays as it was -- an emptied store would answer every search with
+    # nothing, which reads as "nothing was ever stored".
+    tmp_path = db_path + ".rebuild"
+    if os.path.exists(tmp_path):
+        os.remove(tmp_path)
+    db = open_db(base, cfg, db_path=tmp_path)
     import numpy as np
     n = 0
-    for line in open(events_path, encoding="utf-8"):
-        ev = json.loads(line)
-        if ev.get("type") == "add":
-            r = ev["record"]
-            vec = embed(cfg, [r["text"]])[0]
-            db.execute("INSERT OR REPLACE INTO records (id, text, hash, source_date, date_origin, "
-                       "source, scope, vector) VALUES (?,?,?,?,?,?,?,?)",
-                       (r["id"], r["text"], r["hash"], r["source_date"],
-                        r["date_origin"], r["source"], r["scope"],
-                        np.array(vec, dtype=np.float32).tobytes()))
-            n += 1
-        elif ev.get("type") in ("supersede", "prune"):
-            db.execute("UPDATE records SET superseded_by=? WHERE id=?",
-                       (ev.get("new_id") or "pruned", ev["old_id"]))
-    db.commit()
-    db.close()
+    try:
+        with open(events_path, encoding="utf-8") as f:
+            for lineno, line in enumerate(f, 1):
+                if not line.strip():
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError as e:
+                    sys.exit(f"error: {events_path} line {lineno} is not valid JSON ({e}); "
+                             "refusing to rebuild (store.db left untouched)")
+                if ev.get("type") == "add":
+                    r = ev["record"]
+                    vec = embed(cfg, [r["text"]])[0]
+                    db.execute("INSERT OR REPLACE INTO records (id, text, hash, source_date, "
+                               "date_origin, source, scope, vector) VALUES (?,?,?,?,?,?,?,?)",
+                               (r["id"], r["text"], r["hash"], r["source_date"],
+                                r["date_origin"], r["source"], r["scope"],
+                                np.array(vec, dtype=np.float32).tobytes()))
+                    n += 1
+                elif ev.get("type") in ("supersede", "prune"):
+                    db.execute("UPDATE records SET superseded_by=? WHERE id=?",
+                               (ev.get("new_id") or "pruned", ev["old_id"]))
+        db.commit()
+        db.close()
+        _swap_in_rebuilt_store(tmp_path, db_path)
+    except BaseException:
+        db.close()
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
     print(f"REBUILT {n} records from {events_path}")
 
 
@@ -398,6 +462,23 @@ def cmd_audit(cfg, base):
         print(f"filter exclusions logged: {n} (see filter.log)")
 
 
+def iso_date(value):
+    """argparse type for --date: a calendar date written as YYYY-MM-DD.
+
+    Anything else is refused at the door. A date the kit cannot read is
+    ranked as the oldest by the recency tiebreak (_date_ord returns 0), so
+    a mistyped date would quietly put the newest record behind a stale one.
+    """
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        raise argparse.ArgumentTypeError(f"not a date in YYYY-MM-DD form: {value!r}")
+    try:
+        date_cls.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"not a calendar date (expected YYYY-MM-DD): {value!r}") from None
+    return value
+
+
 def main():
     ap = argparse.ArgumentParser(prog="mp")
     ap.add_argument("--base", default=KIT_DIR, help="store directory (default: kit dir)")
@@ -405,7 +486,8 @@ def main():
     a = sub.add_parser("add")
     a.add_argument("--text")
     a.add_argument("--file")
-    a.add_argument("--date", help="source date YYYY-MM-DD (default: today, origin=ingest)")
+    a.add_argument("--date", type=iso_date,
+                   help="source date YYYY-MM-DD (default: today, origin=ingest)")
     a.add_argument("--scope", default="user")
     s = sub.add_parser("search")
     s.add_argument("query")
@@ -414,7 +496,7 @@ def main():
     sup = sub.add_parser("supersede")
     sup.add_argument("--old", required=True)
     sup.add_argument("--new-text", required=True)
-    sup.add_argument("--date", required=True)
+    sup.add_argument("--date", required=True, type=iso_date)
     sup.add_argument("--apply", action="store_true")
     pr = sub.add_parser("prune")
     pr.add_argument("--id", required=True)
