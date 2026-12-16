@@ -1,6 +1,7 @@
 # Runtime stores (canonical log + derived database + exclusion log)
 events.jsonl
 store.db
+store.db.rebuild
 filter.log
 eval-store/
 
