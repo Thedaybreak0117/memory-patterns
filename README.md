@@ -62,7 +62,10 @@ another directory. Runtime files (`events.jsonl`, `store.db`, `filter.log`,
   the new database in a scratch file (`store.db.rebuild`) and swaps it in
   only after the whole log has been applied. If it stops on the way
   (Ollama not reachable, a damaged line in the log), the existing
-  `store.db` is left as it was.
+  `store.db` is left as it was. Just before the swap it clears what an
+  interrupted write may have left next to the old file
+  (`store.db-journal`, `-wal`, `-shm`), so SQLite cannot apply an old
+  journal to the rebuilt database.
 - **Three-signal search** — semantic similarity (bge-m3 vectors via Ollama)
   + keyword score (BM25 over character bigrams) + date.
 - **How the date signal works** — recency is only a tiebreak: records that
@@ -127,7 +130,8 @@ python3 -m unittest discover -s tests -v
 `tests/` replaces the embedding call with a small deterministic stand-in,
 so it runs without Ollama (numpy is still needed). It covers the store
 mechanics: write order, duplicates, the input filter, supersede and prune,
-rebuild (including a rebuild that fails half-way), the date tiebreak on
+rebuild (including a rebuild that fails half-way, a journal left behind by
+an interrupted write, and a swap that fails), the date tiebreak on
 hand-made vectors, and `--date` validation. It does not measure retrieval
 quality with the real embedding model — that is what `eval.py` is for.
 

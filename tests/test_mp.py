@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -330,6 +331,87 @@ class RebuildTests(KitTestCase):
         self.assertEqual(len(mp.search(other, self.base, "ferry")), 2)
         with self.assertRaises(SystemExit):
             mp.search(self.cfg, self.base, "ferry")
+
+
+    def test_rebuild_clears_what_an_interrupted_write_left_next_to_the_store(self):
+        # store.db-journal (and -wal / -shm) belong to the store.db they lie
+        # next to. Left in place, SQLite applies them to the rebuilt file
+        # the next time it is opened.
+        before = self.build_history()
+        for suffix in ("-journal", "-wal", "-shm"):
+            with open(os.path.join(self.base, "store.db" + suffix), "wb") as f:
+                f.write(b"left behind by an interrupted write")
+        _, out = self.quiet(mp.cmd_rebuild, self.cfg, self.base)
+        self.assertIn("REBUILT 4 records", out)
+        self.assertEqual(sorted(os.listdir(self.base)), ["events.jsonl", "store.db"])
+        self.assertEqual(self.rows(), before)
+
+    def test_rebuild_is_not_undone_by_the_journal_of_an_interrupted_write(self):
+        # A write to store.db that died half-way leaves store.db-journal
+        # behind, and SQLite replays that journal the next time store.db is
+        # opened. Replayed over the REBUILT file it puts old pages back:
+        # the rebuild reported success, and the store is stale or malformed.
+        texts = [f"note {i:03d} " + "x" * 800 for i in range(120)]
+        for text in texts:
+            self.add(text)
+        store = os.path.join(self.base, "store.db")
+        journal = store + "-journal"
+        snap = tempfile.TemporaryDirectory()
+        self.addCleanup(snap.cleanup)
+        # Freeze the two files as they are in the middle of a write (journal
+        # synced, part of the new pages already in store.db), then put that
+        # state back: this is what a killed process leaves on disk.
+        db = sqlite3.connect(store, isolation_level=None)
+        try:
+            db.execute("PRAGMA cache_size=3")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE records SET text = 'HALF-WRITTEN ' || text")
+            shutil.copyfile(store, os.path.join(snap.name, "store.db"))
+            shutil.copyfile(journal, os.path.join(snap.name, "store.db-journal"))
+            db.execute("ROLLBACK")
+        finally:
+            db.close()
+        for name in ("store.db", "store.db-journal"):
+            shutil.copyfile(os.path.join(snap.name, name), os.path.join(self.base, name))
+        with open(journal, "rb") as f:
+            synced_records = int.from_bytes(f.read(12)[8:12], "big")
+        self.assertGreater(synced_records, 0, "setup: the journal holds no synced page")
+        with open(store, "rb") as f:
+            self.assertIn(b"HALF-WRITTEN", f.read(), "setup: no half-written page in store.db")
+        # The log is ahead of the store (the case rebuild exists for), by
+        # enough records that the rebuilt file is larger than the old one:
+        # replaying the old journal cuts the file back to the old size.
+        newest = "The newest note, in the log but not in the store."
+        ahead = [f"later note {i:03d} " + "y" * 800 for i in range(60)] + [newest]
+        event = self.events()[-1]
+        with open(os.path.join(self.base, "events.jsonl"), "a", encoding="utf-8") as f:
+            for i, text in enumerate(ahead):
+                event["record"].update(
+                    id="f" * 32 if text == newest else f"{i:032x}", text=text,
+                    hash=hashlib.sha256(text.encode("utf-8")).hexdigest())
+                f.write(json.dumps(event, ensure_ascii=False) + "\n")
+        _, out = self.quiet(mp.cmd_rebuild, self.cfg, self.base)
+        self.assertIn("REBUILT 181 records", out)
+        db = sqlite3.connect(store)
+        try:
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+        finally:
+            db.close()
+        self.assertEqual(sorted(row[1] for row in self.rows()), sorted(texts + ahead))
+        self.assertEqual(self.search_ids(newest)[0], "f" * 32)
+        self.assertEqual(sorted(os.listdir(self.base)), ["events.jsonl", "store.db"])
+
+    def test_swap_that_fails_keeps_the_old_store_and_leaves_no_scratch_file(self):
+        # On Windows the final rename fails while another program has
+        # store.db open. That must not leave store.db.rebuild behind.
+        before = self.build_history()
+        with mock.patch.object(mp.os, "replace",
+                               side_effect=PermissionError(13, "simulated: file in use")):
+            with self.assertRaises(SystemExit) as caught:
+                self.quiet(mp.cmd_rebuild, self.cfg, self.base)
+        self.assertIn("store.db was not replaced", str(caught.exception))
+        self.assertEqual(sorted(os.listdir(self.base)), ["events.jsonl", "store.db"])
+        self.assertEqual(self.rows(), before)
 
 
 class CommandLineTests(KitTestCase):

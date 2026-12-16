@@ -274,6 +274,44 @@ def cmd_search(cfg, base, query):
               f"cos={hit['cos']} bm25={hit['bm25']}  {hit['text'][:80]}")
 
 
+def _swap_in_rebuilt_store(tmp_path, db_path):
+    """Put the rebuilt database in the place of store.db.
+
+    store.db-journal (and -wal / -shm) belong to the store.db they lie next
+    to. A journal left by an interrupted write, found next to the REBUILT
+    file, is replayed over it by SQLite on the next open: the rebuild said
+    it succeeded, and the store went back to old pages or became malformed.
+    So the old store's sidecar files go first and the rename comes last.
+    Stopping between two steps leaves:
+      1. SQLite rolls a left-over journal back into the OLD store.db and
+         deletes it. Stopped half-way: the journal still lies next to the
+         file it belongs to, and the next open finishes the job.
+      2. Whatever is left of the sidecar files is removed. After this: the
+         old store.db (rolled back, or as unreadable as it was) with no
+         sidecar, plus store.db.rebuild, which the next rebuild removes.
+      3. os.replace swaps the file in one step. After it: the new store.db
+         with no sidecar.
+    At no point does the new file lie next to an old journal.
+    """
+    try:
+        if os.path.exists(db_path):
+            try:
+                old = sqlite3.connect(db_path)
+                try:
+                    old.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()
+                finally:
+                    old.close()
+            except sqlite3.Error:
+                pass  # not readable as a database; it is replaced below anyway
+        for suffix in ("-journal", "-wal", "-shm"):
+            if os.path.exists(db_path + suffix):
+                os.remove(db_path + suffix)
+        os.replace(tmp_path, db_path)
+    except OSError as e:
+        sys.exit(f"error: could not put the rebuilt database in place ({e}); "
+                 "store.db was not replaced (is another program using it?)")
+
+
 def cmd_rebuild(cfg, base):
     events_path, db_path, _ = store_paths(base)
     # Check the canonical log exists BEFORE touching store.db, so a
@@ -315,13 +353,13 @@ def cmd_rebuild(cfg, base):
                     db.execute("UPDATE records SET superseded_by=? WHERE id=?",
                                (ev.get("new_id") or "pruned", ev["old_id"]))
         db.commit()
+        db.close()
+        _swap_in_rebuilt_store(tmp_path, db_path)
     except BaseException:
         db.close()
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
         raise
-    db.close()
-    os.replace(tmp_path, db_path)
     print(f"REBUILT {n} records from {events_path}")
 
 
